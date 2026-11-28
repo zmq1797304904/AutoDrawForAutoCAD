@@ -72,6 +72,12 @@ _ACI_COLORS = [
 _ACI_TO_NAME = {i: n for i, n in _ACI_COLORS}
 _NAME_TO_ACI = {n: i for i, n in _ACI_COLORS}
 
+# 图层参数下拉框的可选值，同时允许用户直接输入自定义图层名
+_LAYER_OPTIONS = {
+    'LAYER_CIRCLE': ['长崖边巷道', '白垭巷道'],
+    'LAYER_TEXT': ['长崖边巷道高程文字标注', '白垭巷道高程文字标注'],
+}
+
 # 主 root 引用（batch_process 创建后存到这里，便于 if __name__ 调用 mainloop
 # 阻塞等用户关闭日志窗）
 _ROOT = None
@@ -382,16 +388,17 @@ def _create_main_window():
                                 font=("Microsoft YaHei", 10), padx=10, pady=6)
     param_frame.pack(side=tk.TOP, fill=tk.X, padx=8, pady=(0, 4))
 
-    # 参数定义：(常量名, 标签, 默认值, 类型)；颜色用 'color' 类型走 Combobox 下拉框
+    # 参数定义：(常量名, 标签, 默认值, 类型)；'color' 走只读下拉框，
+    # 'layer' 走可编辑下拉框（可选预设，也可自定义输入）
     _param_defs = [
         ('CIRCLE_RADIUS', '圆半径', str(CIRCLE_RADIUS), float),
         ('CIRCLE_COLOR', '圆颜色', _ACI_TO_NAME[CIRCLE_COLOR], 'color'),
-        ('LAYER_CIRCLE', '圆图层', LAYER_CIRCLE, str),
+        ('LAYER_CIRCLE', '圆图层', LAYER_CIRCLE, 'layer'),
         ('TEXT_HEIGHT', '文字高度', str(TEXT_HEIGHT), float),
         ('TEXT_WIDTH_FACTOR', '文字宽度', str(TEXT_WIDTH_FACTOR), float),
         ('TEXT_COLOR', '文字颜色', _ACI_TO_NAME[TEXT_COLOR], 'color'),
         ('TEXT_STYLE', '文字样式', TEXT_STYLE, str),
-        ('LAYER_TEXT', '文字图层', LAYER_TEXT, str),
+        ('LAYER_TEXT', '文字图层', LAYER_TEXT, 'layer'),
         ('ZOOM_MARGIN', '缩放边距', str(ZOOM_MARGIN), float),
     ]
     param_vars = {}    # 常量名 -> StringVar
@@ -415,6 +422,12 @@ def _create_main_window():
             widget = ttk.Combobox(param_frame, textvariable=var,
                                   values=[n for _, n in _ACI_COLORS],
                                   width=12, state='readonly',
+                                  font=("Microsoft YaHei", 9))
+        elif ptype == 'layer':
+            # 图层用可编辑 Combobox：既可从预设中选择，也可直接输入自定义图层名
+            widget = ttk.Combobox(param_frame, textvariable=var,
+                                  values=_LAYER_OPTIONS.get(name, []),
+                                  width=14, state='normal',
                                   font=("Microsoft YaHei", 9))
         else:
             widget = tk.Entry(param_frame, textvariable=var, width=14,
@@ -620,7 +633,8 @@ def _create_main_window():
                     new_val = _NAME_TO_ACI.get(raw)
                     if new_val is None:
                         raise ValueError("未知颜色名")
-                elif ptype is str:
+                elif ptype is str or ptype == 'layer':
+                    # 文本类：图层额外校验 AutoCAD 不接受的非法字符
                     new_val = raw
                     if name.startswith('LAYER_'):
                         bad = _LAYER_ILLEGAL_CHARS & set(new_val)
@@ -788,73 +802,66 @@ def _split_coords(numbers, axis_order=None):
     return easting, northing, elevation
 
 
-# 备注解析：位置后缀关键词
-_POSITION_KEYWORDS = ('中顶', '右顶', '左顶')
+# 备注中的带符号数值（如 -2、+0.6）。前面不能紧跟数字或小数点，
+# 避免把"3-4"这类区间误读成负偏移。
+_SIGNED_NUMBER_PAT = re.compile(r'(?<![\d.])[+-]\d+(?:\.\d+)?')
+
+# 位置词紧贴高程（1157.225中顶），其他备注用"，"分隔（1157.225，130°，13m）
+_POSITION_KEYWORDS = ('中顶', '右顶', '左顶', '中底', '右底', '左底')
+
+
+def _join_note_suffix(suffix):
+    """把备注后缀接到高程文字后面：位置词直接粘连，其余内容用"，"分隔。"""
+    if not suffix:
+        return ''
+    if suffix in _POSITION_KEYWORDS:
+        return suffix
+    return '，' + suffix
 
 
 def _parse_elevation_note(text):
     """解析 docx 段落文字备注，返回 (offset, suffix) 或 None。
 
-    支持三种形式（同段可多次出现并累积）：
-      - 纯数值："-0.1"、"+1.3"、"-1"   → 高程增减
-      - 纯位置："中顶"、"右顶"、"左顶" → 文字标注追加后缀
-      - 组合：  "+0.6中顶"、"-0.2右顶" → 数值修正 + 后缀追加
+    规则以备注中是否出现带正负号的数值为分界：
+      - 无正负号：整段备注原样作为后缀，高程不变
+        （"中顶" → 1157.225中顶；"130°，13m" → 1157.225，130°，13m）
+      - 有正负号：第一个带符号数值作为高程偏移量；备注含中文/英文逗号时，
+        逗号之后的全部内容作为后缀（"-2m，50°，5m" → 高程-2，后缀"，50°，5m"）；
+        无逗号时，数值及其后的 m/M 单位之后的内容作为后缀
+        （"-0.8m右底" → 高程-0.8，后缀"右底"）
 
-    过滤策略：|offset| > 5 视为非备注（如段落编号、日期等）。
-    后缀去重：同段重复"中顶中顶"只保留一个。
+    无符号的数字（如"5m""50°"）不再计入偏移，只随备注文字一起拼接。
     """
     if not text:
         return None
-
-    offset = 0.0
-    suffix_parts = []
-
-    # 1. 组合形式（数值+位置）：优先匹配，避免被纯数值规则吞掉后缀
-    combo_pat = re.compile(r'([+-]?\d+\.?\d*)\s*(中顶|右顶|左顶)')
-    consumed_spans = []  # 已被组合规则消费的字符区间，避免纯数值规则二次匹配
-    for m in combo_pat.finditer(text):
-        try:
-            v = float(m.group(1))
-        except ValueError:
-            continue
-        if abs(v) > 5:
-            continue
-        offset += v
-        if m.group(2) not in suffix_parts:
-            suffix_parts.append(m.group(2))
-        consumed_spans.append((m.start(), m.end()))
-
-    # 2. 纯位置关键词（未被组合规则覆盖的）
-    pos_pat = re.compile(r'(中顶|右顶|左顶)')
-    consumed_pos_spans = []
-    for m in pos_pat.finditer(text):
-        # 落在已消费区间内则跳过
-        if any(s <= m.start() and m.end() <= e for s, e in consumed_spans):
-            continue
-        if m.group(1) not in suffix_parts:
-            suffix_parts.append(m.group(1))
-        consumed_pos_spans.append((m.start(), m.end()))
-
-    # 3. 纯数值（未被组合规则覆盖的）：|v|<=5 才接受
-    num_pat = re.compile(r'([+-]?\d+\.?\d*)')
-    for m in num_pat.finditer(text):
-        if any(s <= m.start() and m.end() <= e for s, e in consumed_spans):
-            continue
-        try:
-            v = float(m.group(1))
-        except ValueError:
-            continue
-        if abs(v) > 5:
-            continue
-        # 过滤明显非备注：整数部分 > 2 位（如段落编号"2024"、日期"20240301"）
-        int_part = m.group(1).lstrip('+-').split('.')[0]
-        if len(int_part) > 2:
-            continue
-        offset += v
-
-    if offset == 0.0 and not suffix_parts:
+    text = text.strip()
+    if not text:
         return None
-    return (offset, ''.join(suffix_parts))
+
+    m = _SIGNED_NUMBER_PAT.search(text)
+    if m is None:
+        # 没有正负号：备注内容直接拼接在高程文字标注里
+        return (0.0, _join_note_suffix(_flatten_note_text(text)))
+
+    try:
+        offset = float(m.group(0))
+    except ValueError:
+        return (0.0, _join_note_suffix(_flatten_note_text(text)))
+
+    # 逗号之后的内容优先作为后缀；否则取数值之后的剩余内容（去掉 m/M 单位）
+    comma = re.search(r'[，,]', text)
+    if comma is not None and comma.start() > m.end():
+        suffix = text[comma.end():]
+    else:
+        suffix = text[m.end():]
+        suffix = re.sub(r'^\s*[mM](?![A-Za-z])\s*', '', suffix)
+
+    return (offset, _join_note_suffix(_flatten_note_text(suffix)))
+
+
+def _flatten_note_text(s):
+    """备注用于 CAD 单行文字，去掉换行并裁掉首尾空白。"""
+    return s.replace('\r', '').replace('\n', '').strip()
 
 
 def extract_coords(image_path):
@@ -1552,7 +1559,7 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
                     print(f"   🔧 应用备注: 高程 {_trunc3(elevation)} + ({_trunc3(offset)}) = {_trunc3(elevation_new)}, 标注: {_trunc3(elevation_new)}{suffix}")
                     elevation = elevation_new
                 else:
-                    # 不可解析的备注（如纯"中顶"），仅显示备注本身
+                    # 仅空白备注无法解析，只显示备注本身
                     print(f"   📝 备注: {note}")
             valid_points.append((easting, northing, elevation, suffix, filename))
         except (ValueError, TypeError):
