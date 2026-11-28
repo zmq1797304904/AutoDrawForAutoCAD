@@ -826,7 +826,9 @@ def _parse_elevation_note(text):
       - 无正负号：整段备注原样作为后缀，高程不变
         （"中顶" → 1157.225中顶；"130°，13m" → 1157.225，130°，13m）
       - 有正负号：第一个带符号数值作为高程偏移量；备注含中文/英文逗号时，
-        逗号之后的全部内容作为后缀（"-2m，50°，5m" → 高程-2，后缀"，50°，5m"）；
+        数值与逗号之间的位置词保留，逗号之后的内容再用"，"接在后面
+        （"+1.2左顶，120°，12m" → 高程+1.2，后缀"左顶，120°，12m"；
+          "-2m，50°，5m" → 高程-2，后缀"，50°，5m"）；
         无逗号时，数值及其后的 m/M 单位之后的内容作为后缀
         （"-0.8m右底" → 高程-0.8，后缀"右底"）
 
@@ -848,14 +850,20 @@ def _parse_elevation_note(text):
     except ValueError:
         return (0.0, _join_note_suffix(_flatten_note_text(text)))
 
-    # 逗号之后的内容优先作为后缀；否则取数值之后的剩余内容（去掉 m/M 单位）
+    # 备注含逗号：数值与逗号之间的位置词保留，逗号后的说明再接在后面
     comma = re.search(r'[，,]', text)
     if comma is not None and comma.start() > m.end():
-        suffix = text[comma.end():]
-    else:
-        suffix = text[m.end():]
-        suffix = re.sub(r'^\s*[mM](?![A-Za-z])\s*', '', suffix)
+        position = _flatten_note_text(text[m.end():comma.start()])
+        position = re.sub(r'^\s*[mM](?![A-Za-z])\s*', '', position)
+        after = _flatten_note_text(text[comma.end():])
+        if position in _POSITION_KEYWORDS:
+            # 位置词紧贴高程，逗号后的说明再用"，"接上
+            suffix = position + ('，' + after if after else '')
+        else:
+            suffix = _join_note_suffix(after)
+        return (offset, suffix)
 
+    suffix = re.sub(r'^\s*[mM](?![A-Za-z])\s*', '', text[m.end():])
     return (offset, _join_note_suffix(_flatten_note_text(suffix)))
 
 
