@@ -43,6 +43,11 @@ TEXT_COLOR = 3           # AutoCAD 颜色索引：3=绿(acGreen)
 TEXT_STYLE = 'Standard'  # 文字样式
 ZOOM_MARGIN = 5.0        # 绘制完成后视图缩放到绘制区域时的外扩边距（米）
 
+# 巷道边线：把同一 Word 文档内的中线点依次连成多段线，
+# AUTO_OFFSET 为 True 时左右各偏移 ROADWAY_OFFSET 米并删除中线；否则仅连线、保留中线
+AUTO_OFFSET = True
+ROADWAY_OFFSET = 3.0
+
 # COM 瞬态错误重试参数：AutoCAD 忙时会拒绝 RPC 调用，需等待后重试
 COM_RETRY_ATTEMPTS = 5   # 连接/打开图纸、单个坐标点绘制的重试次数
 COM_ZOOM_ATTEMPTS = 3    # 视图缩放的重试次数
@@ -391,15 +396,17 @@ def _create_main_window():
     # 参数定义：(常量名, 标签, 默认值, 类型)；'color' 走只读下拉框，
     # 'layer' 走可编辑下拉框（可选预设，也可自定义输入）
     _param_defs = [
-        ('CIRCLE_RADIUS', '圆半径', str(CIRCLE_RADIUS), float),
-        ('CIRCLE_COLOR', '圆颜色', _ACI_TO_NAME[CIRCLE_COLOR], 'color'),
         ('LAYER_CIRCLE', '圆图层', LAYER_CIRCLE, 'layer'),
-        ('TEXT_HEIGHT', '文字高度', str(TEXT_HEIGHT), float),
-        ('TEXT_WIDTH_FACTOR', '文字宽度', str(TEXT_WIDTH_FACTOR), float),
-        ('TEXT_COLOR', '文字颜色', _ACI_TO_NAME[TEXT_COLOR], 'color'),
-        ('TEXT_STYLE', '文字样式', TEXT_STYLE, str),
+        ('CIRCLE_COLOR', '圆颜色', _ACI_TO_NAME[CIRCLE_COLOR], 'color'),
+        ('CIRCLE_RADIUS', '圆半径', str(CIRCLE_RADIUS), float),
         ('LAYER_TEXT', '文字图层', LAYER_TEXT, 'layer'),
+        ('TEXT_WIDTH_FACTOR', '文字宽度', str(TEXT_WIDTH_FACTOR), float),
+        ('TEXT_HEIGHT', '文字高度', str(TEXT_HEIGHT), float),
+        ('TEXT_STYLE', '文字样式', TEXT_STYLE, str),
+        ('TEXT_COLOR', '文字颜色', _ACI_TO_NAME[TEXT_COLOR], 'color'),
         ('ZOOM_MARGIN', '缩放边距', str(ZOOM_MARGIN), float),
+        ('AUTO_OFFSET', '自动偏移', '是' if AUTO_OFFSET else '否', 'bool'),
+        ('ROADWAY_OFFSET', '偏移距离', str(ROADWAY_OFFSET), float),
     ]
     param_vars = {}    # 常量名 -> StringVar
     param_types = {}   # 常量名 -> 类型
@@ -410,6 +417,7 @@ def _create_main_window():
         'TEXT_HEIGHT': (0.0, 1e6),
         'TEXT_WIDTH_FACTOR': (0.0, 100.0),
         'ZOOM_MARGIN': (0.0, 1e6),
+        'ROADWAY_OFFSET': (0.0, 1e6),
     }
     for i, (name, label, default, ptype) in enumerate(_param_defs):
         row = i // 3
@@ -428,6 +436,12 @@ def _create_main_window():
             widget = ttk.Combobox(param_frame, textvariable=var,
                                   values=_LAYER_OPTIONS.get(name, []),
                                   width=14, state='normal',
+                                  font=("Microsoft YaHei", 9))
+        elif ptype == 'bool':
+            # 是/否用只读 Combobox，避免输入非法值
+            widget = ttk.Combobox(param_frame, textvariable=var,
+                                  values=['是', '否'],
+                                  width=12, state='readonly',
                                   font=("Microsoft YaHei", 9))
         else:
             widget = tk.Entry(param_frame, textvariable=var, width=14,
@@ -546,7 +560,7 @@ def _create_main_window():
         dwg_entry.config(state='readonly' if enabled else tk.DISABLED)
         for name, widget in param_widgets.items():
             try:
-                widget.config(state=('readonly' if param_types[name] == 'color'
+                widget.config(state=('readonly' if param_types[name] in ('color', 'bool')
                                      else tk.NORMAL) if enabled else tk.DISABLED)
             except tk.TclError:
                 pass
@@ -633,6 +647,11 @@ def _create_main_window():
                     new_val = _NAME_TO_ACI.get(raw)
                     if new_val is None:
                         raise ValueError("未知颜色名")
+                elif ptype == 'bool':
+                    # 是否类参数：下拉框只给 是/否
+                    if raw not in ('是', '否'):
+                        raise ValueError("只能是 是/否")
+                    new_val = (raw == '是')
                 elif ptype is str or ptype == 'layer':
                     # 文本类：图层额外校验 AutoCAD 不接受的非法字符
                     new_val = raw
@@ -648,8 +667,13 @@ def _create_main_window():
                         raise ValueError(f"需满足 {rng[0]} < 值 <= {rng[1]}")
                 if new_val != old:
                     module_globals[name] = new_val
-                    # 颜色项额外显示 ACI 与颜色名，便于核对
-                    display = f"{new_val}({_ACI_TO_NAME.get(new_val, '?')})" if ptype == 'color' else new_val
+                    # 颜色项额外显示 ACI 与颜色名，便于核对；布尔项显示 是/否
+                    if ptype == 'color':
+                        display = f"{new_val}({_ACI_TO_NAME.get(new_val, '?')})"
+                    elif ptype == 'bool':
+                        display = '是' if new_val else '否'
+                    else:
+                        display = new_val
                     print(f"⚙️ 参数已更新: {name} = {display}（默认 {old}）")
             except (ValueError, TypeError) as e:
                 print(f"⚠️ 参数 {name}='{raw}' 不合法（{e}），保留默认 {old}")
@@ -808,6 +832,14 @@ _SIGNED_NUMBER_PAT = re.compile(r'(?<![\d.])[+-]\d+(?:\.\d+)?')
 
 # 位置词紧贴高程（1157.225中顶），其他备注用"，"分隔（1157.225，130°，13m）
 _POSITION_KEYWORDS = ('中顶', '右顶', '左顶', '中底', '右底', '左底')
+
+# 左/右顶、左/右底表示该点是巷道边帮测点，不参与中线连线
+_SIDE_POSITION_KEYWORDS = ('左顶', '右顶', '左底', '右底')
+
+
+def _is_side_point(suffix):
+    """备注后缀含左/右侧位置词时，该点不在巷道中线上。"""
+    return any(k in suffix for k in _SIDE_POSITION_KEYWORDS)
 
 
 def _join_note_suffix(suffix):
@@ -1116,10 +1148,131 @@ def _draw_on_doc(doc, points):
     return drawn, failed
 
 
-def draw_circles_on_dwg(dwg_path, points):
+def _polyline_coords(points):
+    """把 [(x, y), ...] 展平为 AddLightWeightPolyline 需要的 [x1,y1,x2,y2,...]。"""
+    flat = []
+    for x, y in points:
+        flat.extend((float(x), float(y)))
+    return win32com.client.VARIANT(pythoncom.VT_ARRAY | pythoncom.VT_R8, flat)
+
+
+class _RoadwayEdgesError(RuntimeError):
+    """边线生成失败。center 非空表示中线已画出但偏移失败，需保留供手工处理。"""
+
+    def __init__(self, cause, center=None):
+        super().__init__(str(cause))
+        self.center = center
+
+
+def _create_roadway_edges(model_space, points, auto_offset):
+    """一次尝试：画中线；auto_offset 为 True 时左右偏移并删除中线，返回边线条数。
+
+    auto_offset 为 False 时只连线、保留中线，返回 0。
+    偏移失败时删除半成品边线并抛出 _RoadwayEdgesError（携带中线对象，
+    由调用方决定保留还是清理重试），避免图上留下一条单边。
+    """
+    center = model_space.AddLightWeightPolyline(_polyline_coords(points))
+    edges = []
+    try:
+        center.Layer = LAYER_CIRCLE
+        center.Closed = False
+        if not auto_offset:
+            return 0
+
+        for distance in (ROADWAY_OFFSET, -ROADWAY_OFFSET):
+            res = center.Offset(distance)
+            if res is None:
+                continue
+            # Offset 对单条开放多段线通常返回对象数组，个别情况下直接返回对象
+            if isinstance(res, (list, tuple)):
+                edges.extend(o for o in res if o is not None)
+            else:
+                edges.append(res)
+
+        if not edges:
+            raise RuntimeError("偏移未生成任何边线")
+        for obj in edges:
+            try:
+                obj.Layer = LAYER_CIRCLE
+            except Exception:
+                pass
+    except Exception as e:
+        for obj in edges:
+            try:
+                obj.Delete()
+            except Exception:
+                pass
+        raise _RoadwayEdgesError(e, center)
+
+    center.Delete()
+    return len(edges)
+
+
+def _draw_roadway_edges(doc, groups, auto_offset=True):
+    """按 Word 文档分组生成巷道边线。
+
+    groups: [(文档名, [(东坐标X, 北坐标Y), ...]), ...]
+    每组内的点已按文档记录顺序排列，并剔除左右边帮点。点数 < 2 时只保留圆，
+    不连线；auto_offset 为 False 时只连线、保留中线；偏移失败时也保留中线，
+    避免把数据丢掉。
+    """
+    model_space = doc.ModelSpace
+    for doc_name, points in groups:
+        if len(points) < 2:
+            print(f"   ℹ️ 巷道 {doc_name}：仅 {len(points)} 个中线点，跳过连线与偏移。")
+            continue
+
+        last_err = None
+        center_kept = None
+        for attempt in range(COM_RETRY_ATTEMPTS):
+            try:
+                edge_count = _create_roadway_edges(model_space, points, auto_offset)
+                if auto_offset:
+                    print(f"   ✅ 巷道边线已生成：{doc_name}（{len(points)} 个中线点，"
+                          f"左右各偏移 {ROADWAY_OFFSET:g}m，共 {edge_count} 条）")
+                else:
+                    print(f"   ✅ 巷道中线已连线（未偏移，中线保留）：{doc_name}"
+                          f"（{len(points)} 个中线点）")
+                last_err = None
+                center_kept = None
+                break
+            except _RoadwayEdgesError as e:
+                last_err = e
+                center_kept = e.center
+                # AutoCAD 忙导致的失败：删掉中线后重试，避免叠加多条重复中线；
+                # 非瞬态错误（如几何自交无法偏移）保留中线，交给用户手工处理
+                if _is_com_call_rejected(e) and attempt < COM_RETRY_ATTEMPTS - 1:
+                    try:
+                        e.center.Delete()
+                    except Exception:
+                        pass
+                    center_kept = None
+                    _com_wait(COM_RETRY_DELAY)
+                    continue
+                break
+            except Exception as e:
+                last_err = e
+                center_kept = None
+                if _is_com_call_rejected(e) and attempt < COM_RETRY_ATTEMPTS - 1:
+                    _com_wait(COM_RETRY_DELAY)
+                    continue
+                break
+
+        if last_err is not None:
+            reason = str(last_err).replace('\n', ' ')[:200]
+            if center_kept is not None:
+                print(f"   ⚠️ 巷道边线生成失败（中线已保留，可手工偏移）：{doc_name} -> {reason}")
+            else:
+                print(f"   ⚠️ 巷道边线生成失败：{doc_name} -> {reason}")
+
+
+def draw_circles_on_dwg(dwg_path, points, centerlines=None, auto_offset=True):
     """打开指定 DWG 文件，在每个坐标点绘制红色圆并标注高程文字。
 
-    points: [(东坐标X, 北坐标Y, 高程, 文件名), ...]
+    points: [(东坐标X, 北坐标Y, 高程, 后缀, 文件名), ...]
+    centerlines: [(文档名, [(东坐标X, 北坐标Y), ...]), ...]；每个文档一条巷道中线，
+                 绘制完成后连成多段线；auto_offset 为 True 时左右各偏移
+                 ROADWAY_OFFSET 米并删除中线，否则保留中线
     坐标系：东坐标 -> CAD 的 X 轴，北坐标 -> CAD 的 Y 轴
     """
     abs_dwg = os.path.abspath(dwg_path)
@@ -1189,6 +1342,13 @@ def draw_circles_on_dwg(dwg_path, points):
         raise last_err
 
     drawn, failed = _draw_on_doc(doc, points)
+
+    if centerlines:
+        if auto_offset:
+            print(f"\n🛣️ 正在生成巷道边线（中线左右各偏移 {ROADWAY_OFFSET:g}m，随后删除中线）...")
+        else:
+            print("\n🛣️ 正在按文档顺序连接巷道中线（自动偏移已关闭，中线保留）...")
+        _draw_roadway_edges(doc, centerlines, auto_offset)
 
     # 视图缩放到本次成功绘制的区域（外扩 ZOOM_MARGIN 米），而不是整张图，
     # 避免 ZoomExtents 把大坐标图纸缩得过小、难以确认刚绘制的点
@@ -1503,10 +1663,10 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
     print("⏳ 正在加载 OCR 模型（首次运行会自动下载，请稍候）...")
     _get_ocr_engine()
 
-    # 4. 收集所有待处理图片：[(完整路径, 显示文件名, 备注字符串), ...]
-    #    先收集文件夹内图片，再提取 docx 内图片
+    # 4. 收集所有待处理图片：[(完整路径, 显示文件名, 备注字符串, 所属文档), ...]
+    #    "所属文档" 为 docx 路径（用于按文档生成巷道边线）；文件夹图片为 None
     supported_formats = ('.png', '.jpg', '.jpeg', '.bmp')
-    image_list = []   # [(完整路径, 显示文件名, 备注字符串), ...]
+    image_list = []   # [(完整路径, 显示文件名, 备注字符串, docx路径或None), ...]
 
     if folder_path:
         try:
@@ -1517,14 +1677,14 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
             return
         for filename in filenames:
             if filename.lower().endswith(supported_formats):
-                image_list.append((os.path.join(folder_path, filename), filename, ''))
+                image_list.append((os.path.join(folder_path, filename), filename, '', None))
         print(f"\n📁 文件夹图片：{len(image_list)} 张")
 
     if docx_paths:
         for docx_path in docx_paths:
             try:
                 imgs = extract_images_from_docx(docx_path, temp_dir)
-                image_list.extend(imgs)
+                image_list.extend((fp, fn, note, docx_path) for fp, fn, note in imgs)
                 notes_count = sum(1 for _, _, n in imgs if n)
                 print(f"📄 {os.path.basename(docx_path)}：提取到 {len(imgs)} 张图片（其中 {notes_count} 张含备注）")
             except Exception as e:
@@ -1538,9 +1698,11 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
 
     valid_points = []   # [(东坐标, 北坐标, 高程, 后缀, 文件名), ...]
     failures = []       # [(图片完整路径, 文件名, 失败原因), ...]
+    centerline_groups = {}   # docx 路径 -> [(东坐标, 北坐标), ...]（文档顺序、仅中线点）
+    side_point_count = 0     # 被剔除的左右边帮点数
     total_images = len(image_list)
     _set_progress(0.0)
-    for idx, (full_path, filename, note) in enumerate(image_list):
+    for idx, (full_path, filename, note, group) in enumerate(image_list):
         result = extract_coords(full_path)
 
         # 5. 打印识别结果
@@ -1570,6 +1732,13 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
                     # 仅空白备注无法解析，只显示备注本身
                     print(f"   📝 备注: {note}")
             valid_points.append((easting, northing, elevation, suffix, filename))
+            # 同一 Word 文档内的点按记录顺序构成一条巷道中线；
+            # 备注含左/右顶、左/右底的是边帮点，不参与连线
+            if group is not None:
+                if _is_side_point(suffix):
+                    side_point_count += 1
+                else:
+                    centerline_groups.setdefault(group, []).append((easting, northing))
         except (ValueError, TypeError):
             # 识别失败或报错：记录原因，稍后统一归档
             east = str(result.get("东坐标", ""))
@@ -1602,12 +1771,24 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
 
     # 7. 打开 DWG 并绘制红色圆
     print(f"\n📌 共识别到 {len(valid_points)} 组有效坐标。")
+    roadway_groups = [(os.path.basename(group), pts)
+                      for group, pts in centerline_groups.items() if pts]
+    if roadway_groups:
+        if AUTO_OFFSET:
+            print(f"🛣️ 检测到 {len(roadway_groups)} 条巷道中线，将连线后左右各偏移 "
+                  f"{ROADWAY_OFFSET:g}m（已剔除 {side_point_count} 个左右边帮点）。")
+        else:
+            print(f"🛣️ 检测到 {len(roadway_groups)} 条巷道中线，自动偏移已关闭，"
+                  f"仅按顺序连线并保留中线（已剔除 {side_point_count} 个左右边帮点）。")
+    elif folder_path and not docx_paths:
+        print("ℹ️ 图片来源为图片文件夹，没有文档分组信息，仅绘制圆与高程标注。")
     print(f"🎯 正在 AutoCAD 中打开图纸并绘制圆(半径 {CIRCLE_RADIUS}m，红色)...\n{'=' * 50}")
 
     draw_failed = []
     cad_fatal = None
     try:
-        count, draw_failed = draw_circles_on_dwg(dwg_path, valid_points)
+        count, draw_failed = draw_circles_on_dwg(dwg_path, valid_points, roadway_groups,
+                                                 AUTO_OFFSET)
     except Exception as e:
         cad_fatal = str(e)
         count = 0
@@ -1623,7 +1804,7 @@ def _batch_process_inner(folder_path, docx_paths, dwg_path, root, temp_dir):
     # 合并 OCR 失败与绘制失败的图片（按文件名去重）
     existing = {name for _, name, _ in failures}
     # 建立 文件名 -> 完整路径 的映射（含文件夹图片和 docx 临时图片）
-    name_to_path = {fn: fp for fp, fn, _ in image_list}
+    name_to_path = {fn: fp for fp, fn, _, _ in image_list}
     for failed_name, reason in draw_failed:
         if failed_name not in existing:
             failures.append((name_to_path.get(failed_name, failed_name), failed_name, reason))
